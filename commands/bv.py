@@ -8,6 +8,7 @@ import typing
 
 from botpy import message as botpy_message
 
+from integrations import bilibili_links
 from integrations import live_data
 from messaging import command_replies
 from utils import async_retry
@@ -115,7 +116,14 @@ class SearchBVCommand(base.Command):
         """Returns video presentation or a user-facing validation error."""
         if not args:
             return "请输入要查询的BV号!"
-        response = await get_bv_info_with_retry("".join(args))
+        text = " ".join(args)
+        try:
+            video_input = await bilibili_links.resolve_video_input(text)
+        except bilibili_links.ShortLinkError as error:
+            return str(error)
+        if video_input == text:
+            video_input = "".join(args)
+        response = await get_bv_info_with_retry(video_input)
         if not response or response.get("code") != 0:
             error = response.get("message", "未知错误") if response else "未知错误"
             return f"查询遇到错误, {error}"

@@ -187,3 +187,37 @@ class GroupBVTests(unittest.IsolatedAsyncioTestCase):
     def test_group_help_lists_bv_without_opening_c2c(self) -> None:
         self.assertIn("查BV", base.render_scene_help("group"))
         self.assertFalse(bv.SearchBVCommand.supports_scene("user"))
+
+    async def test_short_links_reach_shared_guild_and_group_query(self) -> None:
+        for guild in (False, True):
+            with self.subTest(guild=guild):
+                self.fetch.reset_mock()
+                with mock.patch.object(
+                    bv.bilibili_links,
+                    "resolve_video_input",
+                    new=mock.AsyncMock(return_value="BV1zYsfeQEn2"),
+                ) as resolve:
+                    await self.dispatch(
+                        "/查bv 分享 https://bili2233.cn/AncZgdt 看看",
+                        guild=guild,
+                    )
+                resolve.assert_awaited_once_with(
+                    "分享 https://bili2233.cn/AncZgdt 看看"
+                )
+                self.fetch.assert_awaited_once_with("BV1zYsfeQEn2")
+
+    async def test_failed_short_link_skips_upstream_query(self) -> None:
+        with mock.patch.object(
+            bv.bilibili_links,
+            "resolve_video_input",
+            new=mock.AsyncMock(
+                side_effect=bv.bilibili_links.ShortLinkError("短链接解析失败")
+            ),
+        ):
+            await self.dispatch("/查bv https://bili2233.cn/AncZgdt")
+        self.fetch.assert_not_awaited()
+        self.api.post_group_file.assert_not_awaited()
+        self.assertIn(
+            "短链接解析失败",
+            self.api.post_group_message.await_args.kwargs["content"],
+        )
