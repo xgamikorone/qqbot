@@ -30,6 +30,8 @@
 | `live_forwarding/server.py` | 直播事件接收、筛选、持久化和频道推送 |
 | `integrations/live_data.py` | 原 `commands/api.py` 的外部数据请求 |
 | `integrations/live_monitor.py` | Live Monitor 健康检查 |
+| `integrations/vupstats_youtube.py` | VUPStats YouTube 只读查询和频道目录缓存 |
+| `commands/youtube.py` | YouTube 直播、预告、频道查询和别名匹配 |
 | `integrations/baidu_translate.py` | 百度翻译请求与错误解释 |
 | `botpy_ext/` | QQ SDK 扩展 |
 | `botpy_ext/group_upload.py` | 本地群图片分片上传及合并 |

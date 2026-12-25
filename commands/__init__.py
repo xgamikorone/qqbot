@@ -29,6 +29,7 @@ from . import (
     translate,
     scheduled_tasks,
     bv,
+    youtube,
     user_history,
     real_id,
     owner,

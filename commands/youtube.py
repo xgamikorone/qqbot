@@ -1,0 +1,224 @@
+"""YouTube live, upcoming and monitored channel text queries."""
+
+import datetime
+import difflib
+import pathlib
+import unicodedata
+from collections.abc import Mapping, Sequence
+
+import yaml
+
+from integrations import vupstats_youtube as youtube
+from . import base
+from . import help_catalog
+from . import text_query
+
+_ALIASES_PATH = (
+    pathlib.Path(__file__).resolve().parents[1]
+    / "config"
+    / "youtube_aliases.yaml"
+)
+_CLIENT = youtube.YouTubeClient()
+_LIMIT = 5
+_BEIJING = datetime.timezone(datetime.timedelta(hours=8))
+_USAGE = "用法：/yt 直播 [频道]、/yt 预告 [频道]、/yt 频道 [关键词]"
+
+
+def _normalize(text: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _load_aliases(path: pathlib.Path) -> dict[str, tuple[str, ...]]:
+    try:
+        data: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        raise youtube.YouTubeError("YouTube 频道别名配置无法读取。") from error
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise youtube.YouTubeError("YouTube 频道别名配置格式错误。")
+    aliases: dict[str, tuple[str, ...]] = {}
+    for channel_id, names in data.items():
+        if (
+            not isinstance(channel_id, str)
+            or not youtube.CHANNEL_ID_PATTERN.fullmatch(channel_id)
+            or not isinstance(names, list)
+            or not all(isinstance(name, str) and name.strip() for name in names)
+        ):
+            raise youtube.YouTubeError("YouTube 频道别名配置格式错误。")
+        aliases[channel_id] = tuple(names)
+    return aliases
+
+
+def match_channels(
+    query: str,
+    channels: Sequence[youtube.Channel],
+    aliases: Mapping[str, Sequence[str]],
+) -> tuple[list[youtube.Channel], list[youtube.Channel]]:
+    """Returns actual matches and, only if none match, spelling suggestions.
+
+    Canonical IDs keep their case. Exact names take precedence over substring
+    matches. Prefixes rank first among partial matches but never hide ambiguity.
+    """
+    raw = unicodedata.normalize("NFKC", query).strip()
+    exact_id = [item for item in channels if item.channel_id == raw]
+    if exact_id:
+        return exact_id, []
+    needle = _normalize(raw).removeprefix("@")
+    if not needle:
+        return [], []
+    exact = []
+    prefixes = []
+    substrings = []
+    similar: list[tuple[float, youtube.Channel]] = []
+    for item in channels:
+        names = tuple(
+            _normalize(name).removeprefix("@")
+            for name in (
+                item.title,
+                item.handle,
+                *aliases.get(item.channel_id, ()),
+            )
+            if name.strip()
+        )
+        if needle in names:
+            exact.append(item)
+        elif any(name.startswith(needle) for name in names):
+            prefixes.append(item)
+        elif any(needle in name for name in names):
+            substrings.append(item)
+        elif len(needle) >= 3:
+            score = max(
+                (
+                    difflib.SequenceMatcher(None, needle, name).ratio()
+                    for name in names
+                ),
+                default=0.0,
+            )
+            if score >= 0.72:
+                similar.append((score, item))
+    matches = exact or (prefixes + substrings)
+    if matches:
+        return matches, []
+    similar.sort(key=lambda entry: entry[0], reverse=True)
+    return [], [item for _, item in similar[:_LIMIT]]
+
+
+def _one_line(value: str) -> str:
+    return " ".join(value.split())[:100]
+
+
+def _channel_list(channels: Sequence[youtube.Channel]) -> str:
+    lines = []
+    for item in channels[:_LIMIT]:
+        handle = (
+            f" (@{_one_line(item.handle).lstrip('@')})" if item.handle else ""
+        )
+        lines.append(f"{_one_line(item.title)}{handle}\n{item.channel_id}")
+    if len(channels) > _LIMIT:
+        lines.append(f"另有 {len(channels) - _LIMIT} 个结果，请缩小范围。")
+    return "\n".join(lines)
+
+
+def _render_broadcast(item: youtube.Broadcast, *, live: bool) -> str:
+    start = (
+        item.start.astimezone(_BEIJING).strftime("%m-%d %H:%M")
+        if item.start is not None
+        else "未知"
+    )
+    title = f"{_one_line(item.channel_title)}：{_one_line(item.title)}"
+    if live:
+        viewers = f"{item.viewers:,}" if item.viewers is not None else "未知"
+        return f"{title}\n开播：{start}｜采集人数：{viewers}"
+    return f"{title}\n预定：{start}"
+
+
+@base.command("yt", "查youtube")
+class YouTubeCommand(text_query.TextQueryCommand):
+    """Queries the public VUPStats monitoring catalog in QQ conversations."""
+
+    name = "yt"
+    cn_name = "YouTube"
+    help = help_catalog.CommandHelp(
+        title="YouTube 直播查询",
+        category="直播数据",
+        summary="查在播、预告和已监控频道，支持简称和别名",
+        usage="/yt <直播|预告|频道> [频道关键词]",
+        examples=("/yt 直播 樱巫女", "/yt 预告", "/yt 频道 miko"),
+    )
+
+    async def query_and_reply(
+        self, args: list[str], reply: text_query.TextSender
+    ) -> bool:
+        """Resolves a user query and replies without guessing ambiguous names."""
+        if not args or args[0] not in {"直播", "预告", "频道"}:
+            await reply(_USAGE)
+            return False
+        action = args[0]
+        query = " ".join(args[1:]).strip()
+        if len(query) > 100:
+            await reply("频道关键词太长，请输入不超过 100 字的名称或简称。")
+            return False
+        channel_id = None
+        try:
+            if action == "频道" or query:
+                catalog = await _CLIENT.channels()
+                if not catalog:
+                    await reply("VUPStats 暂无已监控的 YouTube 频道。")
+                    return True
+                if query:
+                    matches, suggestions = match_channels(
+                        query, catalog, _load_aliases(_ALIASES_PATH)
+                    )
+                    if not matches:
+                        message = "在 VUPStats 已监控的频道中没有找到匹配。"
+                        if suggestions:
+                            message += "\n你是不是想找：\n" + _channel_list(
+                                suggestions
+                            )
+                        await reply(message)
+                        return False
+                    if len(matches) > 1 and action != "频道":
+                        await reply(
+                            "匹配到多个频道，请补充关键词或使用 @handle / 频道 ID：\n"
+                            + _channel_list(matches)
+                        )
+                        return False
+                    if action == "频道":
+                        catalog = tuple(matches)
+                    else:
+                        channel_id = matches[0].channel_id
+                if action == "频道":
+                    await reply(
+                        "VUPStats 已监控频道：\n" + _channel_list(catalog)
+                    )
+                    return True
+            return await self._broadcasts(action, channel_id, reply)
+        except youtube.YouTubeError as error:
+            await reply(str(error))
+            return False
+
+    async def _broadcasts(
+        self, action: str, channel_id: str | None, reply: text_query.TextSender
+    ) -> bool:
+        live = action == "直播"
+        kind = (
+            youtube.BroadcastKind.LIVE
+            if live
+            else youtube.BroadcastKind.UPCOMING
+        )
+        rows = await _CLIENT.broadcasts(
+            kind, channel_id=channel_id, limit=_LIMIT + 1
+        )
+        if not rows:
+            empty = "在播" if live else "直播预告"
+            await reply(f"VUPStats 暂无符合条件的 YouTube {empty}记录。")
+            return True
+        lines = [f"YouTube {action}（北京时间，来源：VUPStats）"]
+        lines.extend(
+            _render_broadcast(item, live=live) for item in rows[:_LIMIT]
+        )
+        if len(rows) > _LIMIT:
+            lines.append(f"仅显示前 {_LIMIT} 条，可添加频道关键词。")
+        await reply("\n".join(lines))
+        return True
