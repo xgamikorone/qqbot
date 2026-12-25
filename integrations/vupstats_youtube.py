@@ -125,10 +125,17 @@ class YouTubeClient:
             raise YouTubeError("监控频道列表过长，暂时无法完整匹配。")
 
     async def broadcasts(
-        self, kind: BroadcastKind, *, channel_id: str | None, limit: int
+        self,
+        kind: BroadcastKind,
+        *,
+        channel_id: str | None,
+        limit: int,
+        offset: int = 0,
     ) -> list[Broadcast]:
         """Fetches one bounded page, preserving unknown timestamps and counts."""
         params: dict[str, str | int] = {"limit": limit}
+        if offset:
+            params["offset"] = offset
         if channel_id is not None:
             params["channel_id"] = channel_id
         rows = await self._get(kind.value, params)

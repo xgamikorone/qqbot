@@ -58,8 +58,9 @@ YouTube API Key、改数据库或增加定时任务。
 - 新增 `integrations/vupstats_youtube.py`，固定外部 API 根地址和端点，
   不复用 `LIVE_MONITOR_API_TOKEN` 或向外站转发现有认证头。短超时、
   小分页、短缓存；分别处理无记录、超时、上游错误与响应格式异常。
-- `commands/youtube.py` 复用 [`TextQueryCommand`](../commands/text_query.py)
-  的频道／群聊入口，并根据已监控频道匹配名称和别名。
-  列表最多显示五条，时间按北京时间展示。
+- `commands/youtube.py` 复用 [`ImageQueryCommand`](../commands/image_query.py)
+  的频道／群聊入口，使用仓库字体生成北京时间表格。每张最多 15 条，
+  每次最多 3 张；在原命令末尾加 `-p 2` 查看第 46 条起的结果。
+  直播和预告翻页会重新请求，场次变化时可能出现重复或遗漏。
 - 历史、走势图及自动通知另做；第一版用离线替身测试参数、空数组、空字段、
   超时和两种消息场景，无需变更现有 B 站命令或服务配置。

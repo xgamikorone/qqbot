@@ -1,11 +1,12 @@
 """Offline coverage of YouTube matching, queries, and the public HTTP client."""
 
 import datetime
+import pathlib
 import unittest
 from unittest import mock
 
 from commands import base
-from commands import text_query
+from commands import image_query, youtube_table
 from commands import youtube as command
 from integrations import vupstats_youtube as youtube
 
@@ -75,8 +76,9 @@ class YouTubeCommandTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         instance = command.YouTubeCommand(mock.Mock())
-        assert isinstance(instance, text_query.TextQueryCommand)
+        assert isinstance(instance, image_query.ImageQueryCommand)
         self.instance = instance
+        self.send = mock.AsyncMock()
         self.reply = mock.AsyncMock()
         self.client = mock.Mock(spec=youtube.YouTubeClient)
         self.client.channels.return_value = (_MIKO, _OTHER)
@@ -96,29 +98,44 @@ class YouTubeCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(command.YouTubeCommand, base._command_registry["yt"])
         self.assertFalse(self.instance.supports_scene("user"))
         message = mock.Mock()
-        for execute, method in (
-            (self.instance.execute_guild, "send_reply"),
-            (self.instance.execute_group, "reply_group"),
-        ):
-            self.client.broadcasts.reset_mock()
-            with mock.patch.object(
-                self.instance, method, new_callable=mock.AsyncMock
-            ) as send:
-                self.assertTrue(await execute(message, ["直播", "35"]))
-                self.assertIn(
-                    "采集人数：未知", send.await_args_list[-1].args[1]
-                )
-            self.client.broadcasts.assert_awaited_once_with(
+        api = self.instance.client.api
+        api.post_message = mock.AsyncMock()
+        with mock.patch.object(
+            self.instance,
+            "reply_group_local_image",
+            new_callable=mock.AsyncMock,
+        ) as group:
+            self.assertTrue(
+                await self.instance.execute_guild(message, ["直播", "35"])
+            )
+            self.assertTrue(
+                await self.instance.execute_group(message, ["直播", "35"])
+            )
+            group.assert_awaited_once()
+            api.post_message.assert_awaited_once()
+            self.assertEqual(
+                message.id,
+                api.post_message.await_args_list[-1].kwargs["msg_id"],
+            )
+            for path in (
+                group.await_args_list[-1].args[1],
+                api.post_message.await_args_list[-1].kwargs["file_image"],
+            ):
+                self.assertFalse(pathlib.Path(path).exists())
+            self.client.broadcasts.assert_awaited_with(
                 youtube.BroadcastKind.LIVE,
                 channel_id=_MIKO.channel_id,
-                limit=6,
+                limit=46,
+                offset=0,
             )
 
     async def test_ambiguous_query_lists_candidates_and_does_not_fetch(
         self,
     ) -> None:
         self.assertFalse(
-            await self.instance.query_and_reply(["直播", "sakura"], self.reply)
+            await self.instance.query_and_reply(
+                ["直播", "sakura"], self.reply, self.send
+            )
         )
         output = self.reply.await_args_list[-1].args[0]
         self.assertIn("匹配到多个频道", output)
@@ -126,7 +143,9 @@ class YouTubeCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("@sakuramiko", output)
         self.client.broadcasts.assert_not_awaited()
         self.assertTrue(
-            await self.instance.query_and_reply(["频道", "sakura"], self.reply)
+            await self.instance.query_and_reply(
+                ["频道", "sakura"], self.reply, self.send
+            )
         )
         self.client.broadcasts.assert_not_awaited()
 
@@ -134,20 +153,50 @@ class YouTubeCommandTests(unittest.IsolatedAsyncioTestCase):
         self,
     ) -> None:
         self.assertTrue(
-            await self.instance.query_and_reply(["预告"], self.reply)
+            await self.instance.query_and_reply(["预告"], self.reply, self.send)
         )
         self.client.channels.assert_not_awaited()
         self.client.broadcasts.assert_awaited_once_with(
             youtube.BroadcastKind.UPCOMING,
             channel_id=None,
-            limit=6,
+            limit=46,
+            offset=0,
         )
-        self.assertIn("01-02 02:00", self.reply.await_args_list[-1].args[0])
+        self.send.assert_awaited_once()
+        self.assertEqual(
+            ["Miko Ch. さくらみこ", "标题", "01-02 02:00", "未知"],
+            youtube_table._cells(self.client.broadcasts.return_value[0], True),
+        )
+
+    async def test_batch_boundaries_and_upload_failure(self) -> None:
+        self.client.broadcasts.return_value *= 46
+        with mock.patch.object(
+            youtube_table, "draw", return_value="mock.png"
+        ) as draw:
+            await self.instance.query_and_reply(["直播"], self.reply, self.send)
+            self.assertEqual(
+                [1, 16, 31], [call.args[3] for call in draw.call_args_list]
+            )
+            self.assertIn("-p 2", draw.call_args.args[4])
+        self.client.broadcasts.return_value = (
+            self.client.broadcasts.return_value[:1]
+        )
+        self.send.side_effect = RuntimeError("upload")
+        with self.assertRaises(RuntimeError):
+            await self.instance.query_and_reply(
+                ["直播", "-p", "2"], self.reply, self.send
+            )
+        self.assertEqual(
+            45, self.client.broadcasts.await_args_list[-1].kwargs["offset"]
+        )
+        self.assertFalse(
+            pathlib.Path(self.send.await_args_list[-1].args[0]).exists()
+        )
 
     async def test_spelling_suggestion_does_not_fetch_broadcasts(self) -> None:
         self.assertFalse(
             await self.instance.query_and_reply(
-                ["直播", "sakurmiko"], self.reply
+                ["直播", "sakurmiko"], self.reply, self.send
             )
         )
         self.assertIn("你是不是想找", self.reply.await_args_list[-1].args[0])
@@ -156,7 +205,7 @@ class YouTubeCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_empty_list_and_timeout_have_different_replies(self) -> None:
         self.client.broadcasts.return_value = []
         self.assertTrue(
-            await self.instance.query_and_reply(["直播"], self.reply)
+            await self.instance.query_and_reply(["直播"], self.reply, self.send)
         )
         self.assertIn("暂无", self.reply.await_args_list[-1].args[0])
         self.client.broadcasts.side_effect = TimeoutError
