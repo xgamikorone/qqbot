@@ -19,8 +19,9 @@ tzdata==2026.6
 matplotlib==3.11.2
 pandas==3.1.0
 
-# 老婆图片处理
+# 图片处理及字体覆盖检测
 Pillow==13.0.0
+fonttools>=4.61.1
 
 # app.py 的独立下载服务（main.py 未使用，保留以便单独运行）
 fastapi==0.162.0
